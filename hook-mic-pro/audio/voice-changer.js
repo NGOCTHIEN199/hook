@@ -5,7 +5,7 @@
 export const VOICE_PRESETS = {
   none: {
     label: 'Original',
-    icon: '🎙️',
+    icon: 'mic',
     settings: {
       pitch: 1.0, formant: 1.0, effectType: 'none', wetDry: 0,
       gain: 1.0, bassBoost: 0, trebleBoost: 0
@@ -13,7 +13,7 @@ export const VOICE_PRESETS = {
   },
   deep: {
     label: 'Deep Voice',
-    icon: '🔊',
+    icon: 'wave',
     settings: {
       pitch: 0.6, formant: 0.8, effectType: 'reverb',
       wetDry: 0.3, reverbMix: 0.3, bassBoost: 8, trebleBoost: -3
@@ -21,7 +21,7 @@ export const VOICE_PRESETS = {
   },
   highPitch: {
     label: 'High Pitch',
-    icon: '🔔',
+    icon: 'activity',
     settings: {
       pitch: 1.8, formant: 1.5, effectType: 'none',
       wetDry: 0, trebleBoost: 4, bassBoost: -2
@@ -29,7 +29,7 @@ export const VOICE_PRESETS = {
   },
   robot: {
     label: 'Robot',
-    icon: '🤖',
+    icon: 'activity',
     settings: {
       pitch: 1.0, formant: 1.0, effectType: 'robot',
       wetDry: 0.9, distAmount: 0.3, bassBoost: 2
@@ -37,7 +37,7 @@ export const VOICE_PRESETS = {
   },
   demon: {
     label: 'Demon Voice',
-    icon: '😈',
+    icon: 'wave',
     settings: {
       pitch: 0.4, formant: 0.6, effectType: 'distortion',
       wetDry: 0.5, distAmount: 0.7, reverbMix: 0.5,
@@ -46,7 +46,7 @@ export const VOICE_PRESETS = {
   },
   chipmunk: {
     label: 'Chipmunk',
-    icon: '🐿️',
+    icon: 'activity',
     settings: {
       pitch: 2.0, formant: 2.0, effectType: 'none',
       wetDry: 0, trebleBoost: 6, bassBoost: -4
@@ -54,7 +54,7 @@ export const VOICE_PRESETS = {
   },
   radio: {
     label: 'Radio Voice',
-    icon: '📻',
+    icon: 'activity',
     settings: {
       pitch: 1.0, formant: 1.0, effectType: 'radio',
       wetDry: 0.8, distAmount: 0.2, bassBoost: -6, trebleBoost: 2
@@ -62,7 +62,7 @@ export const VOICE_PRESETS = {
   },
   telephone: {
     label: 'Telephone',
-    icon: '📞',
+    icon: 'link',
     settings: {
       pitch: 1.0, formant: 1.1, effectType: 'phone',
       wetDry: 0.9, bassBoost: -8, trebleBoost: -4
@@ -70,7 +70,7 @@ export const VOICE_PRESETS = {
   },
   alien: {
     label: 'Alien Voice',
-    icon: '👽',
+    icon: 'wave',
     settings: {
       pitch: 1.3, formant: 1.6, effectType: 'chorus',
       wetDry: 0.8, lfoRate: 3, lfoDepth: 0.01, trebleBoost: 3
@@ -78,7 +78,7 @@ export const VOICE_PRESETS = {
   },
   monster: {
     label: 'Monster',
-    icon: '👹',
+    icon: 'wave',
     settings: {
       pitch: 0.5, formant: 0.7, effectType: 'distortion',
       wetDry: 0.6, distAmount: 0.5, reverbMix: 0.6,
@@ -87,7 +87,7 @@ export const VOICE_PRESETS = {
   },
   female: {
     label: 'Female-style',
-    icon: '👩',
+    icon: 'mic',
     settings: {
       pitch: 1.4, formant: 1.3, effectType: 'none',
       wetDry: 0, trebleBoost: 2, bassBoost: -1
@@ -95,7 +95,7 @@ export const VOICE_PRESETS = {
   },
   male: {
     label: 'Male-style',
-    icon: '👨',
+    icon: 'mic',
     settings: {
       pitch: 0.75, formant: 0.85, effectType: 'none',
       wetDry: 0, bassBoost: 4, trebleBoost: -1
@@ -103,7 +103,7 @@ export const VOICE_PRESETS = {
   },
   child: {
     label: 'Child-like',
-    icon: '👶',
+    icon: 'mic',
     settings: {
       pitch: 1.7, formant: 1.8, effectType: 'none',
       wetDry: 0, trebleBoost: 5, bassBoost: -3
@@ -111,7 +111,7 @@ export const VOICE_PRESETS = {
   },
   echo: {
     label: 'Echo Chamber',
-    icon: '🏔️',
+    icon: 'wave',
     settings: {
       pitch: 1.0, formant: 1.0, effectType: 'echo',
       wetDry: 0.7, delayTime: 0.4, delayFb: 0.6, reverbMix: 0.5
@@ -119,7 +119,7 @@ export const VOICE_PRESETS = {
   },
   ghost: {
     label: 'Ghost',
-    icon: '👻',
+    icon: 'wave',
     settings: {
       pitch: 0.85, formant: 0.9, effectType: 'reverb',
       wetDry: 0.8, reverbMix: 0.9, reverbGain: 0.9, widener: 0.8
@@ -148,7 +148,7 @@ export class VoiceChanger {
   }
 
   saveCustomPreset(key, label, settings) {
-    this.customPresets[key] = { label, icon: '⭐', settings };
+    this.customPresets[key] = { label, icon: 'star', settings };
     this._saveCustomPresets();
   }
 

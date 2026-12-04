@@ -11,6 +11,9 @@
     "notifications"
   ],
   "host_permissions": ["<all_urls>"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:9876;"
+  },
   "background": {
     "service_worker": "extension/background.js",
     "type": "module"

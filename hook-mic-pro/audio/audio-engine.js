@@ -2,6 +2,21 @@
 // HOOK MIC PRO — Audio Engine
 // ============================================================
 
+function createEmptyMeters() {
+  return {
+    inPeak: 0, outPeak: 0,
+    inPeakL: 0, inPeakR: 0, outPeakL: 0, outPeakR: 0,
+    inRmsL: 0, inRmsR: 0, outRmsL: 0, outRmsR: 0,
+    afterGainPeakL: 0, afterGainPeakR: 0,
+    afterGainRmsL: 0, afterGainRmsR: 0,
+    afterGatePeakL: 0, afterGatePeakR: 0,
+    afterGateRmsL: 0, afterGateRmsR: 0,
+    preLimiterPeakL: 0, preLimiterPeakR: 0,
+    preLimiterRmsL: 0, preLimiterRmsR: 0,
+    inputClippedSamples: 0, limiterHits: 0
+  };
+}
+
 export class AudioEngine {
   constructor() {
     this.ctx           = null;
@@ -9,13 +24,28 @@ export class AudioEngine {
     this.sourceNode    = null;
     this.analyserIn    = null;
     this.analyserOut   = null;
+    this.rawDestNode   = null;
     this.destNode      = null;
     this.stream        = null;
+    this.monitorGain   = null;
     this.running       = false;
+    this.bridgeEnabled = false;
+    this._startPromise = null;
+    this._stopPromise  = null;
+    this._lifecycleId = 0;
     this.deviceId      = 'default';
     this.outputDeviceId = 'default';
     this._listeners    = {};
-    this.meters        = { inPeak: 0, outPeak: 0 };
+    this.meters        = createEmptyMeters();
+    this.graphConnected = false;
+    this.workletSettings = null;
+    this.permissionStatus = 'unknown';
+    this.workletStatus = 'not loaded';
+    this.lastError = null;
+    this.inputTrackMuted = false;
+    this._contextStateListener = null;
+    this._deviceChangeListener = null;
+    this._resumeInProgress = false;
     this.settings = {
       gain: 1.0, noiseGate: 0.015, compThresh: 0.7,
       compRatio: 4.0, muted: false, effectType: 'none',
@@ -46,6 +76,9 @@ export class AudioEngine {
   on(event, cb) {
     if (!this._listeners[event]) this._listeners[event] = [];
     this._listeners[event].push(cb);
+    return () => {
+      this._listeners[event] = (this._listeners[event] || []).filter(listener => listener !== cb);
+    };
   }
 
   emit(event, data) {
@@ -53,92 +86,337 @@ export class AudioEngine {
   }
 
   async start(deviceId) {
-    if (this.running) await this.stop();
+    if (this._startPromise) return this._startPromise;
+    const startPromise = this._start(deviceId);
+    this._startPromise = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this._startPromise === startPromise) this._startPromise = null;
+    }
+  }
+
+  async _start(deviceId) {
+    if (this._stopPromise) await this._stopPromise;
+    if (this.running || this.ctx) await this.stop();
+    const lifecycleId = ++this._lifecycleId;
     this.deviceId = deviceId || this.deviceId;
+    this.lastError = null;
+    this.permissionStatus = 'unknown';
+    this.workletStatus = 'not loaded';
+    this.graphConnected = false;
+    this.workletSettings = null;
+    this.meters = createEmptyMeters();
 
-    this.ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
-
-    await this.ctx.audioWorklet.addModule(
-      chrome.runtime.getURL('audio/audio-worklet-processor.js')
-    );
-
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        deviceId:              this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
-        echoCancellation:      false,
-        noiseSuppression:      false,
-        autoGainControl:       false,
-        channelCount:          2,
-        sampleRate:            48000,
-        sampleSize:            16
-      },
-      video: false
-    });
-
-    this.sourceNode  = this.ctx.createMediaStreamSource(this.stream);
-    this.analyserIn  = this.ctx.createAnalyser();
-    this.analyserIn.fftSize = 2048;
-    this.analyserOut = this.ctx.createAnalyser();
-    this.analyserOut.fftSize = 2048;
-
-    this.workletNode = new AudioWorkletNode(this.ctx, 'hook-mic-processor', {
-      numberOfInputs:  1,
-      numberOfOutputs: 1,
-      outputChannelCount: [2]
-    });
-
-    this.workletNode.port.onmessage = (e) => {
-      if (e.data.type === 'meters') {
-        this.meters = e.data;
-        this.emit('meters', e.data);
+    try {
+      if (!globalThis.AudioContext) {
+        throw new Error('Web Audio is not available in this browser.');
       }
-    };
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Microphone capture is unavailable. Check browser permissions and use a supported secure context.');
+      }
 
-    // Chain: source → analyserIn → worklet → analyserOut → dest
-    this.destNode = this.ctx.createMediaStreamDestination();
-    this.sourceNode.connect(this.analyserIn);
-    this.analyserIn.connect(this.workletNode);
-    this.workletNode.connect(this.analyserOut);
-    this.workletNode.connect(this.destNode);
+      this.ctx = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+      const context = this.ctx;
+      this._contextStateListener = () => this._handleContextState(context);
+      context.addEventListener?.('statechange', this._contextStateListener);
+      if (!context.audioWorklet) {
+        throw new Error('AudioWorklet is not supported by this browser.');
+      }
+      if (context.state === 'suspended') await context.resume();
+      this._assertStartCurrent(lifecycleId);
 
-    // Monitor output (for local monitoring)
-    this.monitorGain = this.ctx.createGain();
-    this.monitorGain.gain.value = 0; // silent by default
-    this.analyserOut.connect(this.monitorGain);
-    this.monitorGain.connect(this.ctx.destination);
+      this.workletStatus = 'loading';
+      this.emit('diagnostics', this.getDiagnostics());
+      const workletUrl = globalThis.chrome?.runtime?.getURL
+        ? chrome.runtime.getURL('audio/audio-worklet-processor.js')
+        : new URL('./audio-worklet-processor.js', import.meta.url).href;
+      await context.audioWorklet.addModule(workletUrl);
+      this._assertStartCurrent(lifecycleId);
+      this.workletStatus = 'ready';
 
-    // Apply all current settings
-    this._applyAllSettings();
+      this.permissionStatus = 'requesting';
+      this.emit('diagnostics', this.getDiagnostics());
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: this.deviceId !== 'default' ? { exact: this.deviceId } : undefined,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: { ideal: 2 },
+          sampleRate: { ideal: 48000 }
+        },
+        video: false
+      });
+      if (lifecycleId !== this._lifecycleId) {
+        stream.getTracks().forEach(track => track.stop());
+        this._assertStartCurrent(lifecycleId);
+      }
+      this.stream = stream;
+      this.permissionStatus = 'granted';
 
-    this.running = true;
-    this.emit('started', { sampleRate: this.ctx.sampleRate });
+      if (context.state === 'suspended') await context.resume();
+      this._assertStartCurrent(lifecycleId);
 
-    // Watch for device disconnect
-    this.stream.getAudioTracks()[0].addEventListener('ended', () => {
-      this.emit('deviceDisconnected', {});
-      this.stop();
-    });
+      this.sourceNode  = context.createMediaStreamSource(this.stream);
+      this.analyserIn  = context.createAnalyser();
+      this.analyserIn.fftSize = 2048;
+      this.analyserOut = context.createAnalyser();
+      this.analyserOut.fftSize = 2048;
+      this.rawDestNode = context.createMediaStreamDestination();
 
-    return this.destNode.stream;
+      this.workletNode = new AudioWorkletNode(context, 'hook-mic-processor', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2]
+      });
+      this.workletNode.addEventListener('processorerror', () => {
+        const error = new Error('AudioWorklet processor failed and the audio engine stopped.');
+        this.workletStatus = 'error';
+        this.lastError = error.message;
+        this.emit('error', { error, phase: 'processor' });
+        this.stop().catch(err => console.error('[AudioEngine] stop after processor failure failed:', err));
+      }, { once: true });
+
+      this.workletNode.port.onmessage = (e) => {
+        if (e.data.type === 'meters') {
+          this.meters = e.data;
+          this.emit('meters', e.data);
+          this.emit('diagnostics', this.getDiagnostics());
+        } else if (e.data.type === 'pcm') {
+          this.emit('pcm', e.data);
+        } else if (e.data.type === 'dspDiagnostics') {
+          this.workletSettings = e.data.settings;
+          this.emit('diagnostics', this.getDiagnostics());
+        }
+      };
+
+      this.destNode = context.createMediaStreamDestination();
+      this.sourceNode.connect(this.analyserIn);
+      this.analyserIn.connect(this.rawDestNode);
+      this.analyserIn.connect(this.workletNode);
+      this.workletNode.connect(this.analyserOut);
+      this.workletNode.connect(this.destNode);
+
+      this.monitorGain = context.createGain();
+      this.monitorGain.gain.value = 0;
+      this.analyserOut.connect(this.monitorGain);
+      this.monitorGain.connect(this.ctx.destination);
+      this.graphConnected = true;
+
+      this._applyAllSettings();
+      this.running = true;
+      this.emit('started', { sampleRate: context.sampleRate, ...this.getDiagnostics() });
+
+      const inputTrack = this.stream.getAudioTracks()[0];
+      this.inputTrackMuted = inputTrack?.muted === true;
+      inputTrack?.addEventListener('ended', () => {
+        if (!this.running || !this.stream?.getAudioTracks().includes(inputTrack)) return;
+        this.emit('deviceDisconnected', {});
+        this.stop().catch(err => console.error('[AudioEngine] stop after disconnect failed:', err));
+      }, { once: true });
+      inputTrack?.addEventListener('mute', () => {
+        this.inputTrackMuted = true;
+        this.emit('inputTrackState', { state: 'muted' });
+      });
+      inputTrack?.addEventListener('unmute', () => {
+        this.inputTrackMuted = false;
+        this.emit('inputTrackState', { state: 'live' });
+      });
+      this._watchActiveDevice(inputTrack);
+
+      return this.destNode.stream;
+    } catch (err) {
+      if (err?.name === 'NotAllowedError' || err?.name === 'SecurityError') {
+        this.permissionStatus = 'denied';
+      } else if (err?.name === 'NotFoundError' || err?.name === 'OverconstrainedError') {
+        this.permissionStatus = 'unavailable';
+      } else if (this.permissionStatus === 'requesting') {
+        this.permissionStatus = 'unknown';
+      }
+      if (err?.name !== 'AbortError' && this.workletStatus === 'loading') {
+        this.workletStatus = 'error';
+      }
+      this.lastError = err?.name === 'AbortError' ? this.lastError : (err?.message || String(err));
+      if (err?.name !== 'AbortError') {
+        try {
+          await this.stop();
+        } catch (cleanupError) {
+          console.error('[AudioEngine] cleanup after start failure failed:', cleanupError);
+        }
+      }
+      if (err?.name !== 'AbortError') this.emit('error', { error: err, phase: 'start' });
+      throw err;
+    }
+  }
+
+  _assertStartCurrent(lifecycleId) {
+    if (lifecycleId !== this._lifecycleId) {
+      const error = new Error('Audio engine startup was cancelled.');
+      error.name = 'AbortError';
+      throw error;
+    }
   }
 
   async stop() {
+    if (this._stopPromise) return this._stopPromise;
+    const stopPromise = this._stop();
+    this._stopPromise = stopPromise;
+    try {
+      return await stopPromise;
+    } finally {
+      if (this._stopPromise === stopPromise) this._stopPromise = null;
+    }
+  }
+
+  async _stop() {
+    this._lifecycleId++;
+    const context = this.ctx;
+    const outputStream = this.destNode?.stream;
+    const rawInputStream = this.rawDestNode?.stream;
+    this.running = false;
+    this.bridgeEnabled = false;
+    this.graphConnected = false;
+    this.workletSettings = null;
+
     if (this.stream) {
       this.stream.getTracks().forEach(t => t.stop());
-      this.stream = null;
     }
-    if (this.workletNode) { this.workletNode.disconnect(); this.workletNode = null; }
-    if (this.sourceNode)  { this.sourceNode.disconnect();  this.sourceNode  = null; }
-    if (this.ctx && this.ctx.state !== 'closed') {
-      await this.ctx.close();
-      this.ctx = null;
+    outputStream?.getTracks().forEach(track => track.stop());
+    rawInputStream?.getTracks().forEach(track => track.stop());
+
+    [this.workletNode, this.sourceNode, this.analyserIn, this.analyserOut,
+      this.rawDestNode, this.destNode, this.monitorGain]
+      .forEach(node => {
+        if (!node) return;
+        try {
+          node.disconnect();
+        } catch (err) {
+          console.warn('[AudioEngine] node disconnect failed:', err);
+        }
+      });
+    if (this.workletNode) this.workletNode.port.onmessage = null;
+    if (context && this._contextStateListener) {
+      context.removeEventListener?.('statechange', this._contextStateListener);
     }
-    this.running = false;
+    if (this._deviceChangeListener) {
+      navigator.mediaDevices?.removeEventListener?.('devicechange', this._deviceChangeListener);
+    }
+
+    this.stream = null;
+    this.workletNode = null;
+    this.sourceNode = null;
+    this.analyserIn = null;
+    this.analyserOut = null;
+    this.rawDestNode = null;
+    this.monitorGain = null;
+    this.destNode = null;
+    this.inputTrackMuted = false;
+    this._contextStateListener = null;
+    this._deviceChangeListener = null;
+    if (this.workletStatus !== 'error') this.workletStatus = 'stopped';
+    this.ctx = null;
+
+    if (context && context.state !== 'closed') await context.close();
+    this.emit('diagnostics', this.getDiagnostics());
     this.emit('stopped', {});
+  }
+
+  _handleContextState(context) {
+    if (context !== this.ctx) return;
+    this.emit('contextState', { state: context.state });
+    this.emit('diagnostics', this.getDiagnostics());
+    if (context.state === 'suspended' && this.running && !this._resumeInProgress) {
+      this._resumeInProgress = true;
+      Promise.resolve()
+        .then(() => context.resume())
+        .catch(error => {
+          this.lastError = `AudioContext resume failed: ${error.message}`;
+          this.emit('error', { error, phase: 'resume' });
+          this.stop().catch(cleanupError =>
+            console.error('[AudioEngine] stop after resume failure failed:', cleanupError));
+        })
+        .finally(() => { this._resumeInProgress = false; });
+    } else if (context.state === 'closed' && this.running) {
+      const error = new Error('AudioContext closed unexpectedly; the audio engine stopped.');
+      this.lastError = error.message;
+      this.emit('error', { error, phase: 'context-closed' });
+      this.stop().catch(cleanupError =>
+        console.error('[AudioEngine] stop after context close failed:', cleanupError));
+    }
+  }
+
+  _watchActiveDevice(track) {
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.addEventListener) return;
+    this._deviceChangeListener = async () => {
+      this.emit('deviceListChanged', {});
+      const activeId = track?.getSettings?.().deviceId;
+      if (!activeId || !mediaDevices.enumerateDevices) return;
+      try {
+        const devices = await mediaDevices.enumerateDevices();
+        const stillPresent = devices.some(device =>
+          device.kind === 'audioinput' && device.deviceId === activeId);
+        if (!stillPresent && this.running && this.stream?.getAudioTracks().includes(track)) {
+          this.emit('deviceDisconnected', { deviceId: activeId });
+          await this.stop();
+        }
+      } catch (error) {
+        this.lastError = `Unable to verify the active microphone after a device change: ${error.message}`;
+        this.emit('warning', { error, phase: 'device-change' });
+      }
+    };
+    mediaDevices.addEventListener('devicechange', this._deviceChangeListener);
+  }
+
+  getDiagnostics() {
+    const track = this.stream?.getAudioTracks()[0];
+    const trackSettings = track?.getSettings?.() || {};
+    return {
+      running: this.running,
+      permission: this.permissionStatus,
+      inputDevice: track?.label || '',
+      inputDeviceId: trackSettings.deviceId || '',
+      inputSampleRate: trackSettings.sampleRate || null,
+      inputChannels: trackSettings.channelCount || null,
+      sampleRate: this.ctx?.sampleRate || null,
+      contextState: this.ctx?.state || 'closed',
+      workletStatus: this.workletStatus,
+      inputTrackState: track ? (this.inputTrackMuted ? 'muted' : track.readyState) : 'inactive',
+      graph: {
+        connectedByEngine: this.graphConnected,
+        inputSource: Boolean(this.sourceNode),
+        inputAnalyser: Boolean(this.analyserIn),
+        worklet: Boolean(this.workletNode),
+        outputAnalyser: Boolean(this.analyserOut),
+        processedStream: Boolean(this.destNode?.stream)
+      },
+      processingSettings: {
+        ...this.settings,
+        eqBands: this.eqBands.map(band => ({ ...band }))
+      },
+      workletSettings: this.workletSettings,
+      meters: { ...this.meters },
+      lastError: this.lastError
+    };
+  }
+
+  requestWorkletDiagnostics() {
+    if (!this.running || !this.workletNode) return false;
+    this.workletNode.port.postMessage({ type: 'getDiagnostics' });
+    return true;
   }
 
   send(type, v) {
     if (this.workletNode) this.workletNode.port.postMessage({ type, v });
+  }
+
+  setBridgeEnabled(enabled) {
+    this.bridgeEnabled = enabled === true;
+    this.workletNode?.port.postMessage({
+      type: 'setBridgeEnabled',
+      enabled: this.bridgeEnabled
+    });
   }
 
   _applyAllSettings() {
@@ -146,7 +424,6 @@ export class AudioEngine {
     this.send('setGain',        s.gain);
     this.send('setNoiseGate',   s.noiseGate);
     this.send('setMuted',       s.muted);
-    this.send('setEffectType',  s.effectType);
     this.send('setEffect',      s.effectType);
     this.send('setWetDry',      s.wetDry);
     this.send('setPitch',       s.pitch);
@@ -217,6 +494,7 @@ export class AudioEngine {
 
   getAnalyserIn()  { return this.analyserIn;  }
   getAnalyserOut() { return this.analyserOut; }
+  getOriginalStream() { return this.rawDestNode?.stream; }
   getOutputStream() { return this.destNode?.stream; }
   getSampleRate()  { return this.ctx?.sampleRate || 48000; }
 }

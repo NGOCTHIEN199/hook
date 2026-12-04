@@ -8,19 +8,27 @@ export class HotkeySystem {
     this._listeners = {};
     this._capturing = false;
     this._captureCallback = null;
+    this._keyDownHandler = null;
     this._init();
   }
 
   on(event, cb) {
     if (!this._listeners[event]) this._listeners[event] = [];
     this._listeners[event].push(cb);
+    return () => {
+      const listeners = this._listeners[event];
+      if (!listeners) return;
+      const index = listeners.indexOf(cb);
+      if (index !== -1) listeners.splice(index, 1);
+    };
   }
   emit(event, data) {
-    (this._listeners[event] || []).forEach(cb => cb(data));
+    [...(this._listeners[event] || [])].forEach(cb => cb(data));
   }
 
   _init() {
-    document.addEventListener('keydown', (e) => {
+    if (this._keyDownHandler) return;
+    this._keyDownHandler = e => {
       if (this._capturing) {
         e.preventDefault();
         const combo = this._comboFromEvent(e);
@@ -34,11 +42,22 @@ export class HotkeySystem {
       const combo = this._comboFromEvent(e);
       if (!combo) return;
       const action = this._bindings[combo];
-      if (action) {
+      if (action && action !== 'toggle_panel') {
         e.preventDefault();
         this.emit('action', { action, combo });
       }
-    });
+    };
+    document.addEventListener('keydown', this._keyDownHandler);
+  }
+
+  dispose() {
+    if (this._keyDownHandler) {
+      document.removeEventListener('keydown', this._keyDownHandler);
+      this._keyDownHandler = null;
+    }
+    this._capturing = false;
+    this._captureCallback = null;
+    this._listeners = {};
   }
 
   _comboFromEvent(e) {

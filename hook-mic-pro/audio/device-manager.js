@@ -5,74 +5,157 @@
 export class DeviceManager {
   constructor() {
     this._listeners = {};
-    this._devices   = { inputs: [], outputs: [] };
-    this._watching  = false;
+    this._devices = { inputs: [], outputs: [] };
+    this._watching = false;
+    this._deviceChangeHandler = null;
   }
 
   on(event, cb) {
     if (!this._listeners[event]) this._listeners[event] = [];
     this._listeners[event].push(cb);
+    return () => {
+      this._listeners[event] = (this._listeners[event] || []).filter(listener => listener !== cb);
+    };
   }
+
   emit(event, data) {
     (this._listeners[event] || []).forEach(cb => cb(data));
   }
 
-  async enumerate() {
+  async getMicrophonePermission() {
+    if (!navigator.permissions?.query) return 'unknown';
     try {
-      // Request permission first so labels are available
-      const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null);
-      const devices    = await navigator.mediaDevices.enumerateDevices();
-      if (tempStream) tempStream.getTracks().forEach(t => t.stop());
+      const permission = await navigator.permissions.query({ name: 'microphone' });
+      return permission.state;
+    } catch {
+      return 'unsupported';
+    }
+  }
 
-      this._devices.inputs  = devices.filter(d => d.kind === 'audioinput').map(d => ({
-        id:    d.deviceId,
-        label: d.label || `Microphone (${d.deviceId.slice(0,8)})`,
-        group: d.groupId
+  async enumerate() {
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.enumerateDevices) {
+      throw new Error('Audio device enumeration is unavailable in this browser.');
+    }
+
+    const devices = await mediaDevices.enumerateDevices();
+    this._devices.inputs = devices
+      .filter(device => device.kind === 'audioinput')
+      .map(device => ({
+        id: device.deviceId,
+        label: device.label || 'Microphone (permission may be required to show its name)',
+        group: device.groupId
       }));
-      this._devices.outputs = devices.filter(d => d.kind === 'audiooutput').map(d => ({
-        id:    d.deviceId,
-        label: d.label || `Speaker (${d.deviceId.slice(0,8)})`,
-        group: d.groupId
+    this._devices.outputs = devices
+      .filter(device => device.kind === 'audiooutput')
+      .map(device => ({
+        id: device.deviceId,
+        label: device.label || 'Audio output (permission may be required to show its name)',
+        group: device.groupId
       }));
 
-      this.emit('devicesUpdated', this._devices);
-      return this._devices;
-    } catch (err) {
-      console.error('[DeviceManager] enumerate error:', err);
-      return this._devices;
+    this.emit('devicesUpdated', this._devices);
+    return this._devices;
+  }
+
+  async testDevice(deviceId = 'default', durationMs = 1000) {
+    if (!Number.isFinite(durationMs) || durationMs < 250 || durationMs > 5000) {
+      throw new RangeError('Microphone test duration must be between 250 and 5000 ms.');
+    }
+
+    let stream;
+    let context;
+    let source;
+    let analyser;
+    let silentGain;
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || !globalThis.AudioContext) {
+        throw new Error('Microphone capture is unavailable in this browser.');
+      }
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: deviceId !== 'default' ? { exact: deviceId } : undefined,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+          channelCount: { ideal: 2 }
+        },
+        video: false
+      });
+      context = new AudioContext({ latencyHint: 'interactive' });
+      if (context.state === 'suspended') await context.resume();
+      source = context.createMediaStreamSource(stream);
+      analyser = context.createAnalyser();
+      analyser.fftSize = 2048;
+      silentGain = context.createGain();
+      silentGain.gain.value = 0;
+      source.connect(analyser);
+      analyser.connect(silentGain);
+      silentGain.connect(context.destination);
+
+      const samples = new Float32Array(analyser.fftSize);
+      const deadline = Date.now() + durationMs;
+      let peak = 0;
+      let sumSquares = 0;
+      let sampleCount = 0;
+      while (Date.now() < deadline) {
+        analyser.getFloatTimeDomainData(samples);
+        for (const sample of samples) {
+          peak = Math.max(peak, Math.abs(sample));
+          sumSquares += sample * sample;
+        }
+        sampleCount += samples.length;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+
+      const trackSettings = stream.getAudioTracks()[0]?.getSettings?.() || {};
+      return {
+        ok: true,
+        peak,
+        rms: Math.sqrt(sumSquares / Math.max(1, sampleCount)),
+        sampleRate: context.sampleRate,
+        channels: trackSettings.channelCount || null
+      };
+    } catch (error) {
+      return { ok: false, error: error.message };
+    } finally {
+      [source, analyser, silentGain].forEach(node => {
+        try { node?.disconnect(); } catch (error) {
+          console.warn('[DeviceManager] test node disconnect failed:', error);
+        }
+      });
+      stream?.getTracks().forEach(track => track.stop());
+      if (context && context.state !== 'closed') await context.close();
     }
   }
 
   startWatching() {
     if (this._watching) return;
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.addEventListener) return;
+
     this._watching = true;
-    navigator.mediaDevices.addEventListener('devicechange', () => {
-      this.enumerate();
-      this.emit('deviceChanged', {});
-    });
+    this._deviceChangeHandler = () => this.enumerate()
+        .then(devices => this.emit('deviceChanged', devices))
+        .catch(error => {
+          this.emit('error', error);
+          return null;
+        });
+    mediaDevices.addEventListener('devicechange', this._deviceChangeHandler);
   }
 
-  getInputs()  { return this._devices.inputs;  }
+  stopWatching() {
+    if (!this._watching) return;
+    navigator.mediaDevices?.removeEventListener?.('devicechange', this._deviceChangeHandler);
+    this._deviceChangeHandler = null;
+    this._watching = false;
+  }
+
+  dispose() {
+    this.stopWatching();
+    this._listeners = {};
+  }
+
+  getInputs() { return this._devices.inputs; }
   getOutputs() { return this._devices.outputs; }
-
-  async testDevice(deviceId) {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { deviceId: { exact: deviceId }, echoCancellation: false }
-      });
-      const ctx    = new AudioContext();
-      const src    = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      src.connect(analyser);
-      const data   = new Float32Array(analyser.fftSize);
-      await new Promise(r => setTimeout(r, 300));
-      analyser.getFloatTimeDomainData(data);
-      const rms = Math.sqrt(data.reduce((s, v) => s + v*v, 0) / data.length);
-      stream.getTracks().forEach(t => t.stop());
-      await ctx.close();
-      return { ok: true, rms };
-    } catch (err) {
-      return { ok: false, error: err.message };
-    }
-  }
 }
